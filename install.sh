@@ -69,8 +69,10 @@ description = "Run Unified End-to-End Security Audit (DevSecOps CVEs + Secrets +
 prompt = """
 Execute the complete, unified security review across both skills to produce a single master report:
 
-1. BASELINE SCAN (DevSecOps):
-   Run `python3 ~/.gemini/config/skills/security-remediation/scan-project.py . --format markdown -o ./DEVSECOPS-BASELINE.md` to catalog all locked dependency CVEs (OSV.dev), secret leaks, git history hygiene, and SAST/IDOR heuristics.
+1. BASELINE SCAN (DevSecOps + Trivy):
+   Run `python3 ~/.gemini/config/skills/security-remediation/scan-project.py . --trivy --format markdown -o ./DEVSECOPS-BASELINE.md` to catalog all locked dependency CVEs (OSV.dev), secret leaks, git history hygiene, SAST/Dockerfile heuristics, and Trivy findings.
+   - If the user passes a local container image tag (e.g. `/security-all localhost/app:tag`), pass `--image <tag>` (never trigger a Docker build automatically).
+   - If the user passes `--no-trivy` (or asks to skip Trivy / without Trivy), omit `--trivy` and run the baseline scan without Trivy.
 
 2. ADVERSARIAL HUNTING & VERIFICATION (Cloudflare Workflow):
    Consult ~/.gemini/config/skills/security-audit/SKILL.md and relevant domain companions (HUNTING.md, WEB-PROTOCOL-AND-AUTH.md, DATA-ISOLATION-AND-LIFECYCLE.md):
@@ -123,8 +125,10 @@ description: Run Unified End-to-End Security Audit (DevSecOps CVEs + Secrets + S
 
 Execute the complete, unified security review across both skills to produce a single master report:
 
-1. BASELINE SCAN (DevSecOps):
-   Run `python3 ~/.agents/skills/security-remediation/scan-project.py . --format markdown -o ./DEVSECOPS-BASELINE.md` to catalog all locked dependency CVEs (OSV.dev), secret leaks, git history hygiene, and SAST/IDOR heuristics.
+1. BASELINE SCAN (DevSecOps + Trivy):
+   Run `python3 ~/.agents/skills/security-remediation/scan-project.py . --trivy --format markdown -o ./DEVSECOPS-BASELINE.md` to catalog all locked dependency CVEs (OSV.dev), secret leaks, git history hygiene, SAST/Dockerfile heuristics, and Trivy findings.
+   - If the user passes a local container image tag (e.g. `/security-all localhost/app:tag`), pass `--image <tag>` (never trigger a Docker build automatically).
+   - If the user passes `--no-trivy` (or asks to skip Trivy / without Trivy), omit `--trivy` and run the baseline scan without Trivy.
 
 2. ADVERSARIAL HUNTING & VERIFICATION (Cloudflare Workflow):
    Consult `~/.agents/skills/security-audit/SKILL.md` and relevant domain companions (HUNTING.md, WEB-PROTOCOL-AND-AUTH.md, DATA-ISOLATION-AND-LIFECYCLE.md):

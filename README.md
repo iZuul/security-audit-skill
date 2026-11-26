@@ -33,6 +33,7 @@ security-audit-skill/
 | **Auto-Remediation** | **Yes** (Surgical patches, non-breaking rules, `--fix-cve`) | Read-only reporting |
 | **6-Phase Adversarial Hunt** | **Yes** (Integrates Cloudflare attack classes & validators) | **Yes** (Core 6-phase workflow) |
 | **Findings & Ledger Validation** | Node.js validators + Python fallback validator | Node.js zero-dependency validators |
+| **Container & Trivy Scan** | **Yes** (Multi-stage Dockerfile checks + `--trivy` / `--image`) | Prompt-based checks |
 | **Slash Command Integration** | `/security-remediation`, `/security-all` | `/security-audit`, `/security-all` |
 
 ---
@@ -113,15 +114,33 @@ npx skills add https://github.com/iZuul/security-audit-skill \
 ### In AI Coding Agents
 
 #### 🌟 All-in-One Master Audit (`/security-all`)
-Use `/security-all` to run both DevSecOps scanning and Cloudflare adversarial audit in one pass, generating a consolidated master report `SECURITY-ALL-REPORT.md`:
+Use `/security-all` to run DevSecOps scanning (including local Trivy by default) and Cloudflare adversarial audit in one pass, generating a consolidated master report `SECURITY-ALL-REPORT.md`:
 
 ```text
+# Full 360° audit (includes Trivy filesystem/misconfig scan by default)
 /security-all
+
+# Full audit + scan an existing local container image via Trivy (never triggers docker build)
+/security-all localhost/specva-admin:sec-verify
+
+# Full 6-phase audit without Trivy (fast / offline mode)
+/security-all --no-trivy
 ```
 
 ```text
 run full security audit on this project and save consolidated report to SECURITY-ALL-REPORT.md
 ```
+
+#### When to Use Which Command (Speed & Token Optimization)
+
+| Goal / Scenario | Recommended Command | Trivy Included? | Speed & Token Footprint |
+| :--- | :--- | :---: | :--- |
+| **Daily dev check & quick auto-fix** | `/security-remediation` | No | Fastest (~3–5s), lowest token usage |
+| **Full 6-phase audit (fast / offline)** | `/security-all --no-trivy` | No | Medium, skips OS/container noise |
+| **Pre-release 360° audit** | `/security-all` | Yes (`fs`) | Full coverage (filtered to `HIGH,CRITICAL` by default) |
+| **Pre-release audit + local image check** | `/security-all <image-tag>` | Yes (`image`) | Full coverage including OS/tooling layers inside the built image |
+
+> **Token Tip**: Trivy scans default to `--trivy-severity HIGH,CRITICAL` so `LOW`/`UNKNOWN` base-image OS findings do not bloat `DEVSECOPS-BASELINE.md` or waste LLM tokens. Pass `--trivy-severity MEDIUM,HIGH,CRITICAL` or `--trivy-severity ALL` on the CLI when you want unfiltered output.
 
 #### DevSecOps & Remediation (`/security-remediation`)
 Use `/security-remediation` or natural language prompts:
@@ -180,6 +199,12 @@ python3 skills/security-remediation/scan-project.py . --fix-cve
 
 # Force offline mode (skip external OSV.dev network requests)
 python3 skills/security-remediation/scan-project.py . --no-osv
+
+# Run local Trivy filesystem & misconfiguration scan (defaults to HIGH,CRITICAL; uses native trivy or podman/docker fallback)
+python3 skills/security-remediation/scan-project.py . --trivy
+
+# Scan an existing local Docker/Podman container image via Trivy (override severity if needed)
+python3 skills/security-remediation/scan-project.py . --image localhost/specva-admin:sec-verify --trivy-severity MEDIUM,HIGH,CRITICAL
 ```
 
 ---
@@ -234,6 +259,7 @@ python3 skills/security-remediation/scan-project.py . --no-osv
 - **Python 3.8+** (for `scan-project.py`, zero external pip dependencies).
 - **Node.js 18+** (for zero-dependency findings and coverage ledger validation scripts).
 - **Git** (for repository reconnaissance and secret history scans).
+- **Trivy** *(optional, for `--trivy` / `--image` scans; falls back to local `podman` or `docker` if available)*.
 - An AI coding agent with support for tool execution, bash commands, and isolated sub-agents.
 
 ---

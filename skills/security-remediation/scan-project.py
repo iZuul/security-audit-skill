@@ -9,8 +9,10 @@ import argparse
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
+import tempfile
 import urllib.request
 import urllib.error
 from pathlib import Path
@@ -1163,21 +1165,227 @@ def check_nextjs_security_config(root: Path) -> List[Dict[str, Any]]:
     return findings
 
 
-def check_docker_and_ci(root: Path) -> List[Dict[str, Any]]:
-    """Audit Dockerfile, .dockerignore, and GitHub Actions workflows."""
+def parse_trivy_json(
+    trivy_data: Dict[str, Any],
+    allowed_severities: Optional[Set[str]] = None,
+) -> List[Dict[str, Any]]:
+    """Convert Trivy JSON output into standard scanner findings."""
     findings = []
-    dockerfile = root / "Dockerfile"
-    dockerignore = root / ".dockerignore"
+    for res in trivy_data.get("Results", []):
+        target = res.get("Target", "container-filesystem")
+        for vuln in res.get("Vulnerabilities", []):
+            sev = str(vuln.get("Severity", "MEDIUM")).upper()
+            if allowed_severities and sev not in allowed_severities:
+                continue
+            vid = vuln.get("VulnerabilityID", "CVE")
+            pkg = vuln.get("PkgName", "package")
+            ver = vuln.get("InstalledVersion", "")
+            fix_ver = vuln.get("FixedVersion", "N/A")
+            title = vuln.get("Title", vuln.get("Description", ""))[:120]
+            findings.append({
+                "severity": sev,
+                "rule_id": f"TRIVY-{vid}",
+                "title": f"Trivy: {pkg}@{ver} {vid} (Fixed: {fix_ver})",
+                "file": target,
+                "line": 1,
+                "snippet": f"{title} | Location: {target}",
+            })
+        for mis in res.get("Misconfigurations", []):
+            sev = str(mis.get("Severity", "MEDIUM")).upper()
+            if allowed_severities and sev not in allowed_severities:
+                continue
+            mid = mis.get("ID", "MISCONFIG")
+            title = mis.get("Title", "")[:120]
+            findings.append({
+                "severity": sev,
+                "rule_id": f"TRIVY-{mid}",
+                "title": f"Trivy Misconfig: {title}",
+                "file": target,
+                "line": 1,
+                "snippet": mis.get("Resolution", mis.get("Message", ""))[:140],
+            })
+    return findings
 
-    if dockerfile.exists():
+
+def run_trivy_scan(
+    root: Path,
+    image_tag: Optional[str] = None,
+    severity: str = "HIGH,CRITICAL",
+) -> Tuple[List[Dict[str, Any]], List[str]]:
+    """
+    Execute Trivy scanner locally (via native CLI binary or container engine fallback)
+    on a local container image or project filesystem.
+    """
+    findings: List[Dict[str, Any]] = []
+    notes: List[str] = []
+
+    trivy_bin = shutil.which("trivy")
+    container_engine = shutil.which("podman") or shutil.which("docker")
+
+    if not trivy_bin and not container_engine:
+        notes.append(
+            "Trivy scan requested but neither `trivy` binary nor container engine (podman/docker) was found locally. "
+            "Install trivy via: curl -sfL https://raw.githubusercontent.com/aquasecurity/trivy/main/contrib/install.sh | sh -s -- -b ~/.local/bin"
+        )
+        return findings, notes
+
+    sev_norm = (severity or "").strip().upper()
+    sev_args: List[str] = []
+    allowed_sevs: Optional[Set[str]] = None
+    if sev_norm and sev_norm != "ALL":
+        sev_args = ["--severity", sev_norm]
+        allowed_sevs = {s.strip() for s in sev_norm.split(",") if s.strip()}
+
+    tmp_dir: Optional[str] = None
+    try:
+        if trivy_bin:
+            base_cmd = [trivy_bin]
+            if image_tag:
+                cmd = base_cmd + ["image", *sev_args, "--format", "json", "--quiet", image_tag]
+            else:
+                cmd = base_cmd + ["fs", "--scanners", "vuln,misconfig", *sev_args, "--format", "json", "--quiet", str(root)]
+        else:
+            engine_name = Path(container_engine).name
+            notes.append(f"Using local {engine_name} to invoke aquasec/trivy container scanner.")
+            if image_tag:
+                # Detect local daemon socket for scanning local images without registry pull
+                sock_candidates = []
+                if engine_name == "podman":
+                    try:
+                        sock_candidates.append(Path(f"/run/user/{os.getuid()}/podman/podman.sock"))
+                    except AttributeError:
+                        pass
+                    sock_candidates.append(Path("/run/podman/podman.sock"))
+                else:
+                    sock_candidates.append(Path("/var/run/docker.sock"))
+
+                local_sock = next((s for s in sock_candidates if s.exists()), None)
+                if local_sock:
+                    cmd = [
+                        container_engine, "run", "--rm",
+                        "-v", f"{local_sock}:/var/run/docker.sock:ro",
+                        "-e", "DOCKER_HOST=unix:///var/run/docker.sock",
+                        "aquasec/trivy", "image", *sev_args, "--format", "json", "--quiet", image_tag,
+                    ]
+                else:
+                    # Fallback for rootless podman without active socket: export local image to temp tar
+                    tmp_dir = tempfile.mkdtemp(prefix="trivy-img-")
+                    tar_path = Path(tmp_dir) / "image.tar"
+                    save_proc = subprocess.run(
+                        [container_engine, "save", "-o", str(tar_path), image_tag],
+                        capture_output=True,
+                        text=True,
+                        timeout=60,
+                    )
+                    if save_proc.returncode == 0 and tar_path.exists():
+                        cmd = [
+                            container_engine, "run", "--rm",
+                            "-v", f"{tmp_dir}:/scan:ro",
+                            "aquasec/trivy", "image", "--input", "/scan/image.tar",
+                            *sev_args, "--format", "json", "--quiet",
+                        ]
+                    else:
+                        cmd = [
+                            container_engine, "run", "--rm",
+                            "aquasec/trivy", "image", *sev_args, "--format", "json", "--quiet", image_tag,
+                        ]
+            else:
+                cmd = [
+                    container_engine, "run", "--rm",
+                    "-v", f"{root}:/target:ro",
+                    "aquasec/trivy", "fs", "--scanners", "vuln,misconfig", *sev_args, "--format", "json", "--quiet", "/target",
+                ]
+
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+        if proc.stdout:
+            data = json.loads(proc.stdout)
+            findings.extend(parse_trivy_json(data, allowed_severities=allowed_sevs))
+        if proc.returncode != 0 and proc.stderr:
+            notes.append(f"Trivy notice: {proc.stderr.strip()[:200]}")
+    except subprocess.TimeoutExpired:
+        notes.append("Trivy scan timed out after 120s.")
+    except Exception as e:
+        notes.append(f"Trivy scan execution notice: {e}")
+    finally:
+        if tmp_dir:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+
+    return findings, notes
+
+
+def _parse_dockerfile_stages(df_content: str) -> List[Dict[str, Any]]:
+    """Parse multi-stage Dockerfile into structured stage blocks with line numbers."""
+    stages: List[Dict[str, Any]] = []
+    current: Optional[Dict[str, Any]] = None
+    for idx, raw_line in enumerate(df_content.splitlines(), start=1):
+        m = re.match(r"^\s*FROM\s+(?:--platform=\S+\s+)?(\S+)(?:\s+AS\s+(\S+))?", raw_line, re.IGNORECASE)
+        if m:
+            if current is not None:
+                stages.append(current)
+            current = {
+                "from_image": m.group(1),
+                "name": (m.group(2) or "").lower(),
+                "line": idx,
+                "body_lines": [],
+            }
+        elif current is not None:
+            current["body_lines"].append(raw_line)
+    if current is not None:
+        stages.append(current)
+    for st in stages:
+        st["body"] = "\n".join(st["body_lines"])
+    return stages
+
+
+def check_docker_and_ci(root: Path) -> List[Dict[str, Any]]:
+    """Audit Dockerfile(s), .dockerignore, and GitHub Actions workflows locally."""
+    findings = []
+
+    # Discover root and sub-workspace Dockerfiles (including Dockerfile.* variants) up to depth 3
+    dockerfiles: List[Path] = []
+
+    def _collect_dockerfiles(directory: Path, depth: int = 0) -> None:
+        if depth > 3:
+            return
+        try:
+            for entry in sorted(directory.iterdir()):
+                if entry.is_file() and (entry.name == "Dockerfile" or entry.name.startswith("Dockerfile.")):
+                    dockerfiles.append(entry)
+                elif entry.is_dir() and entry.name not in IGNORE_DIRS and not entry.name.startswith("."):
+                    _collect_dockerfiles(entry, depth + 1)
+        except Exception:
+            pass
+
+    _collect_dockerfiles(root)
+
+    cache_tooling_re = re.compile(
+        r"(?:corepack\s+(?:prepare|enable)|npm\s+i(?:nstall)?\s+-g|pnpm\s+(?:setup|install|add)|yarn\s+(?:global|install))",
+        re.IGNORECASE,
+    )
+    build_tooling_re = re.compile(
+        r"(?:(?:pnpm|npm|yarn)\s+(?:run\s+)?build|turbo\s+(?:run|prune)|tsc\b|go\s+build|cargo\s+build|pip\s+install|apk\s+add[^\n]*build-base)",
+        re.IGNORECASE,
+    )
+    cache_cleanup_re = re.compile(
+        r"rm\s+-(?:rf|fr)\s+[^\n]*(?:\.cache|\.npm|pnpm|yarn)",
+        re.IGNORECASE,
+    )
+
+    for dockerfile in dockerfiles:
+        rel_df = str(dockerfile.relative_to(root)).replace("\\", "/")
+        dockerignore = dockerfile.parent / ".dockerignore"
+        if not dockerignore.exists():
+            dockerignore = root / ".dockerignore"
+
         df_content = dockerfile.read_text(encoding="utf-8", errors="ignore")
+
         if re.search(r"^\s*COPY\s+\.\s+", df_content, re.MULTILINE):
             if not dockerignore.exists():
                 findings.append({
                     "severity": "HIGH",
                     "rule_id": "SEC-DOCKER-001",
                     "title": "Dockerfile copies context (`COPY . .`) without a `.dockerignore` file",
-                    "file": "Dockerfile",
+                    "file": rel_df,
                     "line": 1,
                     "snippet": "Local `.env` or `.git` secrets may be baked into the container image.",
                 })
@@ -1188,7 +1396,7 @@ def check_docker_and_ci(root: Path) -> List[Dict[str, Any]]:
                         "severity": "HIGH",
                         "rule_id": "SEC-DOCKER-002",
                         "title": "`.dockerignore` does not exclude `.env*` files",
-                        "file": ".dockerignore",
+                        "file": str(dockerignore.relative_to(root)).replace("\\", "/"),
                         "line": 1,
                         "snippet": "Add `.env*` to `.dockerignore` to prevent leaking local secrets into Docker images.",
                     })
@@ -1198,10 +1406,56 @@ def check_docker_and_ci(root: Path) -> List[Dict[str, Any]]:
                 "severity": "LOW",
                 "rule_id": "SEC-DOCKER-003",
                 "title": "Dockerfile does not specify a non-root `USER`",
-                "file": "Dockerfile",
+                "file": rel_df,
                 "line": 1,
                 "snippet": "Container processes will run as `root` by default unless `USER` is set.",
             })
+
+        # Multi-stage analysis: SEC-DOCKER-004 (tooling/corepack cache leak) & SEC-DOCKER-005 (build stage inheritance)
+        stages = _parse_dockerfile_stages(df_content)
+        if len(stages) > 1:
+            stage_by_name = {st["name"]: st for st in stages if st["name"]}
+            final_stage = stages[-1]
+            parent_key = final_stage["from_image"].lower()
+
+            if parent_key in stage_by_name:
+                # Walk ancestor stage chain to collect inherited commands
+                ancestor_bodies: List[str] = []
+                visited: Set[str] = set()
+                curr_key = parent_key
+                while curr_key in stage_by_name and curr_key not in visited:
+                    visited.add(curr_key)
+                    anc = stage_by_name[curr_key]
+                    ancestor_bodies.append(anc["body"])
+                    curr_key = anc["from_image"].lower()
+
+                inherited_body = "\n".join(ancestor_bodies)
+                has_cache_tooling = bool(cache_tooling_re.search(inherited_body))
+                has_build_tooling = bool(build_tooling_re.search(inherited_body))
+                has_cleanup = bool(
+                    cache_cleanup_re.search(inherited_body)
+                    or cache_cleanup_re.search(final_stage["body"])
+                )
+                runner_label = final_stage["name"] or "final"
+
+                if has_cache_tooling and not has_cleanup:
+                    findings.append({
+                        "severity": "HIGH",
+                        "rule_id": "SEC-DOCKER-004",
+                        "title": f"Tooling/Corepack cache leaked to production stage via `FROM {final_stage['from_image']} AS {runner_label}`",
+                        "file": rel_df,
+                        "line": final_stage["line"],
+                        "snippet": "Package manager tarballs in `/root/.cache/node/corepack` (e.g. vulnerable bundled `tar`) are inherited by the runtime image. Use a fresh runtime base (`FROM node:22-alpine AS runner`) or clean `/root/.cache`.",
+                    })
+                elif has_cache_tooling or has_build_tooling:
+                    findings.append({
+                        "severity": "MEDIUM",
+                        "rule_id": "SEC-DOCKER-005",
+                        "title": f"Production stage inherits build/tooling stage (`FROM {final_stage['from_image']}`) instead of a clean minimal base",
+                        "file": rel_df,
+                        "line": final_stage["line"],
+                        "snippet": "Use a clean minimal runtime base (`FROM node:22-alpine AS runner`) with `COPY --from=builder` to prevent leaking build CLI tools into production.",
+                    })
 
     workflows_dir = root / ".github" / "workflows"
     if workflows_dir.exists() and workflows_dir.is_dir():
@@ -1546,6 +1800,9 @@ def main() -> None:
     parser.add_argument("--git-history", action="store_true", help="Scan recent git commit history for leaked secrets")
     parser.add_argument("--fix-cve", action="store_true", help="Auto-populate package.json overrides for OSV.dev CVEs")
     parser.add_argument("--no-osv", action="store_true", help="Skip live OSV.dev API calls and use only offline CVE database")
+    parser.add_argument("--image", metavar="IMAGE_TAG", help="Scan local Docker/Podman container image using Trivy (e.g. specva-admin:sec-verify)")
+    parser.add_argument("--trivy", action="store_true", help="Force deep local Trivy vulnerability & misconfig scan on project filesystem")
+    parser.add_argument("--trivy-severity", default="HIGH,CRITICAL", metavar="LEVELS", help="Comma-separated Trivy severity filter (default: HIGH,CRITICAL; use ALL for unfiltered)")
     parser.add_argument("--emit-ledger", metavar="FILE", help="Write Cloudflare-style coverage-ledger.json to FILE")
     parser.add_argument("--validate-findings", metavar="FILE", help="Validate structured findings.json schema")
     args = parser.parse_args()
@@ -1587,6 +1844,12 @@ def main() -> None:
     findings = scan_files(root, only_files=staged_files)
     if args.git_history:
         findings.extend(scan_git_history(root))
+
+    if args.image or args.trivy:
+        trivy_findings, trivy_notes = run_trivy_scan(root, image_tag=args.image, severity=args.trivy_severity)
+        findings.extend(trivy_findings)
+        if trivy_notes:
+            dep_audit.setdefault("notes", []).extend(trivy_notes)
 
     if args.format == "json":
         report_str = json.dumps({

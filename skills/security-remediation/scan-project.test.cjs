@@ -215,3 +215,117 @@ test("scan-project.py traces dependency origin and detects inBundle bundled depe
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("scan-project.py detects Dockerfile corepack cache leakage (SEC-DOCKER-004), avoids double-reporting & false positives, and supports Dockerfile.* variants", () => {
+  const dir = makeTempFixture({
+    ".gitignore": ".env\n",
+    ".dockerignore": ".env*\nnode_modules\n",
+    // 1. Custom stage name with corepack cache leak -> SEC-DOCKER-004 only (no duplicate SEC-DOCKER-005)
+    "apps/admin/Dockerfile.prod": `
+FROM node:22.23.4-alpine AS common
+RUN corepack enable && corepack prepare pnpm@9.0.0 --activate
+
+FROM common AS runner
+WORKDIR /app
+USER node
+CMD ["node", "server.js"]
+`.trim(),
+    // 2. Clean minimal base stage inherited by runner -> NEITHER SEC-DOCKER-004 nor SEC-DOCKER-005
+    "apps/clean/Dockerfile": `
+FROM node:22.23.4-alpine AS base
+RUN apk add --no-cache libc6-compat tzdata
+
+FROM base AS runner
+WORKDIR /app
+USER node
+CMD ["node", "server.js"]
+`.trim(),
+    // 3. Build stage with cache cleanup inherited by runner -> SEC-DOCKER-005 only
+    "apps/built/Dockerfile": `
+FROM node:22.23.4-alpine AS builder
+RUN corepack enable && corepack prepare pnpm@9.0.0 --activate && pnpm build && rm -rf /root/.cache
+
+FROM builder AS runner
+WORKDIR /app
+USER node
+CMD ["node", "server.js"]
+`.trim(),
+  });
+
+  try {
+    const stdout = execFileSync(
+      "python3",
+      [SCANNER_PATH, dir, "--no-osv", "--format", "json"],
+      { encoding: "utf8" }
+    );
+    const report = JSON.parse(stdout);
+    const adminFindings = report.findings.filter((f) => f.file === "apps/admin/Dockerfile.prod");
+    const cleanFindings = report.findings.filter((f) => f.file === "apps/clean/Dockerfile");
+    const builtFindings = report.findings.filter((f) => f.file === "apps/built/Dockerfile");
+
+    assert.ok(adminFindings.some((f) => f.rule_id === "SEC-DOCKER-004"), "Expected SEC-DOCKER-004 on Dockerfile.prod with custom stage name");
+    assert.ok(!adminFindings.some((f) => f.rule_id === "SEC-DOCKER-005"), "Should not double-report SEC-DOCKER-005 when SEC-DOCKER-004 fires");
+
+    assert.equal(cleanFindings.length, 0, "Clean minimal base stage should produce zero false positives");
+
+    assert.ok(!builtFindings.some((f) => f.rule_id === "SEC-DOCKER-004"), "Cleaned cache should not fire SEC-DOCKER-004");
+    assert.ok(builtFindings.some((f) => f.rule_id === "SEC-DOCKER-005"), "Expected SEC-DOCKER-005 when runner inherits builder stage");
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("scan-project.py parses Trivy JSON container scan findings correctly", () => {
+  const trivySample = {
+    Results: [
+      {
+        Target: "root/.cache/node/corepack/v1/pnpm/9.0.0/dist/node_modules/tar/package.json",
+        Class: "lang-pkgs",
+        Type: "node-pkg",
+        Vulnerabilities: [
+          {
+            VulnerabilityID: "CVE-2026-59873",
+            PkgName: "tar",
+            InstalledVersion: "6.2.1",
+            FixedVersion: "7.5.19",
+            Severity: "CRITICAL",
+            Title: "tar: node-tar: Denial of Service via crafted gzip bomb",
+          },
+          {
+            VulnerabilityID: "CVE-2026-00001",
+            PkgName: "busybox",
+            InstalledVersion: "1.36.0",
+            FixedVersion: "1.36.1",
+            Severity: "LOW",
+            Title: "Minor low-severity OS issue",
+          },
+        ],
+      },
+    ],
+  };
+
+  const pyCode = `
+import json, sys, importlib.util
+from pathlib import Path
+scanner_path = Path("${SCANNER_PATH}").resolve()
+spec = importlib.util.spec_from_file_location("scan_project", scanner_path)
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+
+sample = json.loads('''${JSON.stringify(trivySample)}''')
+findings = mod.parse_trivy_json(sample, allowed_severities={"HIGH", "CRITICAL"})
+print(json.dumps(findings))
+`;
+
+  const stdout = execFileSync(
+    "python3",
+    ["-c", pyCode],
+    { encoding: "utf8" }
+  );
+  const findings = JSON.parse(stdout);
+  assert.equal(findings.length, 1);
+  assert.equal(findings[0].rule_id, "TRIVY-CVE-2026-59873");
+  assert.equal(findings[0].severity, "CRITICAL");
+  assert.match(findings[0].file, /corepack/);
+  assert.match(findings[0].title, /tar@6.2.1/);
+});

@@ -9,11 +9,17 @@ Orchestrate both `security-remediation` (DevSecOps baseline + auto-fix) and `sec
 
 ## Execution Workflow
 
-### 1. Phase 1: Deterministic DevSecOps Baseline
-Run the scanner to discover all locked package CVEs, git commit leaks, and SAST leads:
+### 1. Phase 1: Deterministic DevSecOps Baseline (with Trivy)
+Run the scanner to discover all locked package CVEs, git commit leaks, SAST/Dockerfile leads, and Trivy filesystem/misconfig findings:
 ```bash
-python3 <skill-dir>/../security-remediation/scan-project.py . --format markdown -o ./DEVSECOPS-BASELINE.md
+python3 <skill-dir>/../security-remediation/scan-project.py . --trivy --format markdown -o ./DEVSECOPS-BASELINE.md
 ```
+
+- **Local Container Image Scan**: If the user supplies a local container image tag (e.g. `/security-all localhost/specva-admin:sec-verify`), run with `--image <image-tag>` instead of only `--trivy` (never trigger `docker build` automatically).
+- **Opt-out (`--no-trivy`)**: If the user passes `--no-trivy` (or asks to skip Trivy / run without Trivy), omit `--trivy` and run:
+  ```bash
+  python3 <skill-dir>/../security-remediation/scan-project.py . --format markdown -o ./DEVSECOPS-BASELINE.md
+  ```
 
 ### 2. Phase 2: Adversarial Verification & Hunting
 Using the methodology from `../security-audit/HUNTING.md` and domain companions:
