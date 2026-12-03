@@ -46,8 +46,8 @@ The `security-remediation` skill combines deterministic baseline scanning with L
 
 1. **Deterministic Baseline Scanner (`scan-project.py`)**:
    - Zero-dependency Python 3 CLI tool.
-   - **Live OSV.dev Batch CVE Lookup**: Queries `https://api.osv.dev/v1/querybatch` for `package-lock.json`, `package.json`, `requirements.txt`, `go.mod`, and `composer.json`.
-   - **Offline CVE Floor**: Automatically falls back to an embedded CVE table in air-gapped sandboxes (`next`, `ws`, `undici`, `zod`, `jsonwebtoken`, `axios`, `lodash`, `cryptography`, `fastapi`, `django`, etc.).
+   - **Live Multi-Ecosystem OSV.dev + Runtime CVE/EOL Lookup**: Queries `https://api.osv.dev/v1/querybatch` across npm/pnpm/yarn, Python (`requirements.txt`, `poetry.lock`, `uv.lock`, `Pipfile.lock`, `pyproject.toml`), Go (`go.mod`), PHP (`composer.lock`, `composer.json`), Ruby (`Gemfile.lock`), Rust (`Cargo.lock`), Java (`pom.xml`), and Elixir (`mix.lock`), plus **Runtime CVE & EOL checks** for **Node.js, Go, Python, PHP, Ruby, and Java** (`nodejs/security-wg`, `OSV.dev Go/stdlib`, `endoflife.date`).
+   - **Offline CVE & Runtime Floor**: Automatically falls back to embedded package and runtime CVE/EOL tables in air-gapped sandboxes (`--no-osv`).
    - **Secret & Git Hygiene**: Scans for leaked keys, tokens, hardcoded DB credentials, tracked `.env` files, and past commits (`--git-history`).
    - **Next.js & SAST Heuristics**: Detects broken access control / IDOR in `"use server"` actions (`SEC-IDOR-001`), unverified cookie slicing (`SEC-AUTH-001`), raw SQL interpolation (`SEC-SQL-001`), code execution (`SEC-RCE-001`), and Docker/CI misconfigurations.
 2. **Safe Auto-Remediation (`AUTO-REMEDIATION.md`)**:

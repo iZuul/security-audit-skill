@@ -141,7 +141,11 @@ Every code finding must follow this standardized card format with consistent Rul
 
 ## 7. Standard Triaged False Positives Table
 
-False positives must **always be presented in a clean GFM table** (never unstructured bullet paragraphs):
+False positives must **always be presented in a clean GFM table** (never unstructured bullet paragraphs).
+
+> **Issue Determination & False-Positive Hygiene**:
+> - Provably safe patterns — compile-time constants (e.g., `constant.TABLE_*` table-name concatenation), parameterized query builders passing bound arguments (`?` / `$n` / `:n`), isolated test fixtures/mocks (`*_test.go`, `*.test.*`), and bare PEM header constants without key material — are **not** security issues and must never be recorded in Section 3.
+> - Reserve Section 4 for genuinely ambiguous scanner/manual leads that required explicit code-flow verification; do not pollute reports with bulk safe-constant noise.
 
 ```markdown
 ## 4. Triaged False Positives
